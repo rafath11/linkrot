@@ -1,0 +1,5 @@
+# Sample documentation / runbook links — replace with your own list.
+# One URL per line. Lines starting with # are ignored.
+https://example.com/
+https://example.com/this-page-does-not-exist
+http://example.com/
