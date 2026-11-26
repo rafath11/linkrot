@@ -13,9 +13,10 @@ with # are ignored), or a CSV whose first column that looks like URLs is
 used when the file ends in .csv and its header contains a "url" column.
 
 Usage:
-  python3 linkrot.py urls.txt                 # grouped report
-  python3 linkrot.py urls.txt --timeout 5     # shorter per-link timeout
-  python3 linkrot.py urls.txt --show-ok       # also list the healthy links
+python3 linkrot.py urls.txt              # grouped report
+python3 linkrot.py urls.txt --timeout 5  # shorter per-link timeout
+python3 linkrot.py urls.txt --show-ok    # also list the healthy links
+python3 linkrot.py urls.txt --workers 20 # increase concurrent checks
 
 Each link is checked with HEAD first (falling back to GET when a server
 refuses HEAD). Redirects are followed and the chain is reported, so a
@@ -29,9 +30,10 @@ import csv
 import sys
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 
 OK, REDIRECT, BROKEN, UNREACHABLE = "OK", "REDIRECT", "BROKEN", "UNREACHABLE"
-
 
 class RecordingRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self):
@@ -47,13 +49,15 @@ def check(url, timeout):
     handler = RecordingRedirectHandler()
     opener = urllib.request.build_opener(handler)
     headers = {"User-Agent": "linkrot/1.0 (+documentation link checker)"}
+
+
     for method in ("HEAD", "GET"):
         req = urllib.request.Request(url, headers=headers, method=method)
         try:
             with opener.open(req, timeout=timeout) as resp:
                 status = resp.status
                 final = resp.geturl()
-            break
+                break
         except urllib.error.HTTPError as e:
             if method == "HEAD" and e.code in (405, 501):
                 continue  # server refuses HEAD — retry as GET
@@ -62,6 +66,7 @@ def check(url, timeout):
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             reason = getattr(e, "reason", e)
             return UNREACHABLE, f"{type(reason).__name__}: {reason}"
+
     hops = len(handler.chain)
     if 200 <= status < 300:
         if hops:
@@ -77,26 +82,44 @@ def load_urls(path):
     if path.lower().endswith(".csv"):
         with open(path, newline="", encoding="utf-8-sig") as fh:
             rows = list(csv.reader(fh))
-        if not rows:
-            return urls
-        header = [c.strip().lower() for c in rows[0]]
-        if "url" in header:
-            idx = header.index("url")
-            return [r[idx].strip() for r in rows[1:] if len(r) > idx and r[idx].strip()]
+            if not rows:
+                return urls
+            header = [c.strip().lower() for c in rows[0]]
+            if "url" in header:
+                idx = header.index("url")
+                return [r[idx].strip() for r in rows[1:]
+                        if len(r) > idx and r[idx].strip()]
         # no url header — fall through and treat lines as plain text
-    with open(path, encoding="utf-8-sig") as fh:
+    with open(path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if line and not line.startswith("#"):
                 urls.append(line)
     return urls
 
-
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Check a list of URLs for dead links and redirects.")
+    p = argparse.ArgumentParser(
+        description="Check a list of URLs for dead links and redirects."
+    )
+
     p.add_argument("file", help="text file (one URL per line) or CSV with a url column")
-    p.add_argument("--timeout", type=float, default=10.0, help="per-link timeout in seconds (default: 10)")
-    p.add_argument("--show-ok", action="store_true", help="list healthy links too (default: summary count only)")
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="per-link timeout in seconds (default: 10)",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=10,
+        help="number of concurrent URL checks (default: 10)",
+    )
+    p.add_argument(
+        "--show-ok",
+        action="store_true",
+        help="list healthy links too (default: summary count only)",
+    )
     args = p.parse_args(argv)
 
     try:
@@ -107,32 +130,63 @@ def main(argv=None):
     if not urls:
         print("ERROR: no URLs found in file", file=sys.stderr)
         return 2
-    bad_scheme = [u for u in urls if not u.lower().startswith(("http://", "https://"))]
-    if bad_scheme:
-        print(f"ERROR: not http(s) URLs: {', '.join(bad_scheme)}", file=sys.stderr)
+    if args.timeout <= 0:
+        print("ERROR: --timeout must be greater than 0", file=sys.stderr)
+        return 2
+    if args.workers <= 0:
+        print("ERROR: --workers must be greater than 0", file=sys.stderr)
         return 2
 
+    bad_scheme = [
+        u for u in urls
+        if not u.lower().startswith(("http://", "https://"))
+    ]
+    if bad_scheme:
+        print(
+            f"ERROR: not http(s) URLs: {', '.join(bad_scheme)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Preserve input order while checks run concurrently. Without this index,
+    # as_completed() would make the report nondeterministic.
+    results = [None] * len(urls)
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures = {
+            executor.submit(check, url, args.timeout): index
+            for index, url in enumerate(urls)
+        }
+        for future in as_completed(futures):
+            index = futures[future]
+            try:
+                results[index] = future.result()
+            except Exception as e:
+                results[index] = (
+                    UNREACHABLE,
+                    f"{type(e).__name__}: {e}",
+                )
+
     groups = {OK: [], REDIRECT: [], BROKEN: [], UNREACHABLE: []}
-    for url in urls:
-        group, detail = check(url, args.timeout)
+    for url, result in zip(urls, results):
+        group, detail = result
         groups[group].append((url, detail))
 
-    print(f"File:         {args.file}")
+    print(f"File: {args.file}")
     print(f"URLs checked: {len(urls)}")
-    print(f"OK:           {len(groups[OK])}")
-    print(f"Redirected:   {len(groups[REDIRECT])}")
-    print(f"Broken:       {len(groups[BROKEN])} (4xx/5xx)")
-    print(f"Unreachable:  {len(groups[UNREACHABLE])} (DNS/timeout/TLS/connection)")
+    print(f"OK: {len(groups[OK])}")
+    print(f"Redirected: {len(groups[REDIRECT])}")
+    print(f"Broken: {len(groups[BROKEN])} (4xx/5xx)")
+    print(f"Unreachable: {len(groups[UNREACHABLE])} (DNS/timeout/TLS/connection)")
 
     for group in (BROKEN, UNREACHABLE, REDIRECT):
         if groups[group]:
             print(f"\n{group}:")
             for url, detail in groups[group]:
-                print(f"  {url}  [{detail}]")
+                print(f" {url} [{detail}]")
     if args.show_ok and groups[OK]:
         print("\nOK:")
         for url, detail in groups[OK]:
-            print(f"  {url}  [{detail}]")
+            print(f" {url} [{detail}]")
 
     return 1 if (groups[BROKEN] or groups[UNREACHABLE]) else 0
 
