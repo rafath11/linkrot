@@ -13,10 +13,10 @@ with # are ignored), or a CSV whose first column that looks like URLs is
 used when the file ends in .csv and its header contains a "url" column.
 
 Usage:
-python3 linkrot.py urls.txt              # grouped report
-python3 linkrot.py urls.txt --timeout 5  # shorter per-link timeout
-python3 linkrot.py urls.txt --show-ok    # also list the healthy links
-python3 linkrot.py urls.txt --workers 20 # increase concurrent checks
+    python3 linkrot.py urls.txt              # grouped report
+    python3 linkrot.py urls.txt --timeout 5  # shorter per-link timeout
+    python3 linkrot.py urls.txt --show-ok    # also list the healthy links
+    python3 linkrot.py urls.txt --workers 20 # increase concurrent checks
 
 Each link is checked with HEAD first (falling back to GET when a server
 refuses HEAD). Redirects are followed and the chain is reported, so a
@@ -25,15 +25,18 @@ link that still "works" but lands somewhere new is visible, not hidden.
 Exit codes: 0 = every link OK, 1 = broken or unreachable links found,
 2 = usage/file error.
 """
+
 import argparse
 import csv
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 OK, REDIRECT, BROKEN, UNREACHABLE = "OK", "REDIRECT", "BROKEN", "UNREACHABLE"
+
 
 class RecordingRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self):
@@ -49,8 +52,6 @@ def check(url, timeout):
     handler = RecordingRedirectHandler()
     opener = urllib.request.build_opener(handler)
     headers = {"User-Agent": "linkrot/1.0 (+documentation link checker)"}
-
-
     for method in ("HEAD", "GET"):
         req = urllib.request.Request(url, headers=headers, method=method)
         try:
@@ -66,7 +67,6 @@ def check(url, timeout):
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             reason = getattr(e, "reason", e)
             return UNREACHABLE, f"{type(reason).__name__}: {reason}"
-
     hops = len(handler.chain)
     if 200 <= status < 300:
         if hops:
@@ -89,7 +89,7 @@ def load_urls(path):
                 idx = header.index("url")
                 return [r[idx].strip() for r in rows[1:]
                         if len(r) > idx and r[idx].strip()]
-        # no url header — fall through and treat lines as plain text
+            # no url header — fall through and treat lines as plain text
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -97,10 +97,24 @@ def load_urls(path):
                 urls.append(line)
     return urls
 
+
+def is_valid_http_url(url):
+    """Return True only for an absolute HTTP(S) URL with a hostname."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except (TypeError, ValueError):
+        return False
+    return (
+        parsed.scheme.lower() in ("http", "https")
+        and bool(parsed.hostname)
+    )
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         description="Check a list of URLs for dead links and redirects."
     )
+
 
     p.add_argument("file", help="text file (one URL per line) or CSV with a url column")
     p.add_argument(
@@ -136,14 +150,10 @@ def main(argv=None):
     if args.workers <= 0:
         print("ERROR: --workers must be greater than 0", file=sys.stderr)
         return 2
-
-    bad_scheme = [
-        u for u in urls
-        if not u.lower().startswith(("http://", "https://"))
-    ]
-    if bad_scheme:
+    bad_urls = [url for url in urls if not is_valid_http_url(url)]
+    if bad_urls:
         print(
-            f"ERROR: not http(s) URLs: {', '.join(bad_scheme)}",
+            f"ERROR: invalid http(s) URLs: {', '.join(bad_urls)}",
             file=sys.stderr,
         )
         return 2
@@ -165,7 +175,6 @@ def main(argv=None):
                     UNREACHABLE,
                     f"{type(e).__name__}: {e}",
                 )
-
     groups = {OK: [], REDIRECT: [], BROKEN: [], UNREACHABLE: []}
     for url, result in zip(urls, results):
         group, detail = result
