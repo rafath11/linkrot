@@ -21,6 +21,7 @@ Usage:
 Each link is checked with HEAD first (falling back to GET when a server
 refuses HEAD). Redirects are followed and the chain is reported, so a
 link that still "works" but lands somewhere new is visible, not hidden.
+HTTP errors reached after redirects include the final destination.
 
 Exit codes: 0 = every link OK, 1 = broken or unreachable links found,
 2 = usage/file error.
@@ -52,6 +53,7 @@ def check(url, timeout):
     handler = RecordingRedirectHandler()
     opener = urllib.request.build_opener(handler)
     headers = {"User-Agent": "linkrot/1.0 (+documentation link checker)"}
+
     for method in ("HEAD", "GET"):
         req = urllib.request.Request(url, headers=headers, method=method)
         try:
@@ -62,18 +64,31 @@ def check(url, timeout):
         except urllib.error.HTTPError as e:
             if method == "HEAD" and e.code in (405, 501):
                 continue  # server refuses HEAD — retry as GET
-            status, final = e.code, url
+            status = e.code
+            final = e.geturl() or url
             break
+
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
             reason = getattr(e, "reason", e)
-            return UNREACHABLE, f"{type(reason).__name__}: {reason}"
+            detail = f"{type(reason).__name__}: {reason}"
+
+            hops = len(handler.chain)
+            if hops:
+                detail += f" after {hops} redirect(s) -> {url}"
+            return UNREACHABLE, detail
+
     hops = len(handler.chain)
     if 200 <= status < 300:
         if hops:
             return REDIRECT, f"{status} after {hops} redirect(s) -> {final}"
         return OK, f"{status}"
+
     if 300 <= status < 400:
         return REDIRECT, f"{status} -> {final} (chain ends without a page)"
+
+    if hops:
+        return BROKEN, f"HTTP {status} after {hops} redirect(s) -> {final}"
+
     return BROKEN, f"HTTP {status}"
 
 
@@ -87,9 +102,13 @@ def load_urls(path):
             header = [c.strip().lower() for c in rows[0]]
             if "url" in header:
                 idx = header.index("url")
-                return [r[idx].strip() for r in rows[1:]
-                        if len(r) > idx and r[idx].strip()]
-            # no url header — fall through and treat lines as plain text
+                return [
+                    r[idx].strip()
+                    for r in rows[1:]
+                    if len(r) > idx and r[idx].strip()
+                ]
+            # No URL header — fall through and treat lines as plain text.
+
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -114,9 +133,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(
         description="Check a list of URLs for dead links and redirects."
     )
-
-
-    p.add_argument("file", help="text file (one URL per line) or CSV with a url column")
+    p.add_argument(
+        "file",
+        help="text file (one URL per line) or CSV with a url column",
+    )
     p.add_argument(
         "--timeout",
         type=float,
@@ -141,6 +161,7 @@ def main(argv=None):
     except OSError as e:
         print(f"ERROR: cannot read {args.file}: {e}", file=sys.stderr)
         return 2
+
     if not urls:
         print("ERROR: no URLs found in file", file=sys.stderr)
         return 2
@@ -150,6 +171,7 @@ def main(argv=None):
     if args.workers <= 0:
         print("ERROR: --workers must be greater than 0", file=sys.stderr)
         return 2
+
     bad_urls = [url for url in urls if not is_valid_http_url(url)]
     if bad_urls:
         print(
@@ -158,7 +180,7 @@ def main(argv=None):
         )
         return 2
 
-    # Preserve input order while checks run concurrently. Without this index,
+    # Preserve input order while checks run concurrently. Otherwise,
     # as_completed() would make the report nondeterministic.
     results = [None] * len(urls)
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
@@ -175,6 +197,7 @@ def main(argv=None):
                     UNREACHABLE,
                     f"{type(e).__name__}: {e}",
                 )
+
     groups = {OK: [], REDIRECT: [], BROKEN: [], UNREACHABLE: []}
     for url, result in zip(urls, results):
         group, detail = result
@@ -191,11 +214,12 @@ def main(argv=None):
         if groups[group]:
             print(f"\n{group}:")
             for url, detail in groups[group]:
-                print(f" {url} [{detail}]")
+                print(f"  {url} [{detail}]")
+
     if args.show_ok and groups[OK]:
         print("\nOK:")
         for url, detail in groups[OK]:
-            print(f" {url} [{detail}]")
+            print(f"  {url} [{detail}]")
 
     return 1 if (groups[BROKEN] or groups[UNREACHABLE]) else 0
 
