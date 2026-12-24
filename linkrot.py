@@ -25,7 +25,6 @@ Examples:
     python3 linkrot.py export.csv --csv-column url --csv-out report.csv
     python3 linkrot.py urls.txt --json report.json --workers 20
 """
-
 import argparse
 import csv
 import json
@@ -79,7 +78,7 @@ def check_url(url, timeout=10, retries=2):
 
 def _attempt(url, timeout):
     """One check attempt. Returns (category, detail, retryable)."""
-    # HEAD first — cheap. Some servers reject HEAD (405/501) or lie
+    # HEAD first — cheap. Some servers reject HEAD (403/404/405/501) or lie
     # about it, so fall back to GET in those cases.
     for method in ("HEAD", "GET"):
         handler = RedirectHandler()
@@ -92,7 +91,7 @@ def _attempt(url, timeout):
                 status = response.status
                 final_url = response.geturl()
         except urllib.error.HTTPError as exc:
-            if method == "HEAD" and exc.code in (405, 501):
+            if method == "HEAD" and exc.code in (403, 404, 405, 501):
                 continue  # try GET
             retryable = exc.code in RETRY_STATUSES
             return BROKEN, "HTTP {}".format(exc.code), retryable
@@ -170,7 +169,6 @@ def main(argv=None):
     except OSError as exc:
         print("linkrot: cannot read {}: {}".format(args.file, exc), file=sys.stderr)
         return 2
-
     if not urls:
         print("linkrot: no URLs found in {}".format(args.file), file=sys.stderr)
         return 2
@@ -179,8 +177,7 @@ def main(argv=None):
     workers = max(1, min(args.workers, len(urls)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
-            pool.submit(check_url, url, args.timeout, args.retries): url
-            for url in urls
+            pool.submit(check_url, url, args.timeout, args.retries): url for url in urls
         }
         for future in as_completed(futures):
             url, category, detail = future.result()
@@ -203,7 +200,6 @@ def main(argv=None):
             print("\n{}:".format(group))
             for url, detail in groups[group]:
                 print("  {}  [{}]".format(url, detail))
-
     if args.show_ok and groups[OK]:
         print("\nOK:")
         for url, detail in groups[OK]:
