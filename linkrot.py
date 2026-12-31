@@ -43,9 +43,6 @@ UNREACHABLE = "UNREACHABLE"
 
 USER_AGENT = "linkrot/1.0 (+https://github.com/rafath11/linkrot)"
 
-# Statuses worth retrying: rate limiting and transient server errors.
-RETRY_STATUSES = {429, 500, 502, 503, 504}
-
 
 class RedirectHandler(urllib.request.HTTPRedirectHandler):
     """Follow redirects, but remember that we did, and where we landed."""
@@ -93,7 +90,7 @@ def _attempt(url, timeout):
         except urllib.error.HTTPError as exc:
             if method == "HEAD" and exc.code in (403, 404, 405, 501):
                 continue  # try GET
-            retryable = exc.code in RETRY_STATUSES
+            retryable = exc.code == 429 or 500 <= exc.code <= 599
             return BROKEN, "HTTP {}".format(exc.code), retryable
         except (urllib.error.URLError, ssl.SSLError, TimeoutError,
                 ConnectionError, OSError) as exc:
